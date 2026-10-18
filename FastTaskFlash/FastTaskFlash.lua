@@ -91,8 +91,21 @@ local function CheckPvPQueues()
 	end
 end
 
--- HP tracking
+-- HP tracking: Midnight (WoW 12.x) can return protected "secret" values.
+-- Never convert, compare or calculate with secret health data in addon Lua.
+-- Combat-start and UNIT_COMBAT alerts still work when health is restricted.
 local lastHP
+
+local function GetSafePlayerHealth()
+    local hp = UnitHealth("player")
+    if type(issecretvalue) == "function" and issecretvalue(hp) then
+        return nil
+    end
+    if type(hp) ~= "number" then
+        return nil
+    end
+    return hp
+end
 
 local function CreateOptionsPanel()
 	local panel = CreateFrame("Frame")
@@ -192,7 +205,7 @@ local function RegisterRuntimeEvents()
 	f:RegisterEvent("PLAYER_REGEN_DISABLED")
 	f:RegisterUnitEvent("UNIT_COMBAT", "player")
 	f:RegisterUnitEvent("UNIT_HEALTH", "player")
-	lastHP = tonumber(tostring(UnitHealth("player")))
+	lastHP = GetSafePlayerHealth()
 
 	CheckPvPQueues()
 end
@@ -201,9 +214,12 @@ f:RegisterEvent("ADDON_LOADED")
 f:RegisterEvent("PLAYER_LOGIN")
 
 f:SetScript("OnEvent", function(self, event, arg1, ...)
-	if event == "ADDON_LOADED" and arg1 == addonName then
-		InitSavedVars()
-		CreateOptionsPanel()
+	if event == "ADDON_LOADED" then
+		if arg1 == addonName then
+			InitSavedVars()
+			CreateOptionsPanel()
+		end
+		-- Ignore unrelated addon loads instead of treating them as requests.
 		return
 	end
 
@@ -236,10 +252,13 @@ f:SetScript("OnEvent", function(self, event, arg1, ...)
 		if arg1 ~= "player" or not FastTaskFlashDB.combat then return end
 
 		local combatEvent = ...
+		if type(issecretvalue) == "function" and issecretvalue(combatEvent) then
+			return
+		end
 		local now = GetTime()
-		-- Avoid constant sound/flash spam while still alerting for a new attack
-		-- after the previous taskbar alert has had time to finish.
-		if combatEvent and (now - lastCombatNotify) >= 6 then
+		-- Ignore healing events. Notify about incoming damage, blocks, misses,
+		-- parries, etc., without repeated alerts during the same encounter.
+		if combatEvent and combatEvent ~= "HEAL" and (now - lastCombatNotify) >= 6 then
 			lastCombatNotify = now
 			FastTaskNotify(0)
 		end
@@ -249,8 +268,12 @@ f:SetScript("OnEvent", function(self, event, arg1, ...)
 	if event == "UNIT_HEALTH" then
 		if arg1 ~= "player" then return end
 
-		local hp = tonumber(tostring(UnitHealth("player")))
-		if not hp then return end
+		local hp = GetSafePlayerHealth()
+		if hp == nil then
+			-- Do not compare against stale HP after a secret-value interval.
+			lastHP = nil
+			return
+		end
 
 		if hp <= 0 then
 			lastHP = hp
